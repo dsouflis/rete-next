@@ -47,6 +47,10 @@ export class WME {
       s += ")";
       return s;
     }
+
+    toObject(): any {
+      return this.fields.map(f => (f instanceof WME) ? f.toObject() : f);
+    }
 }
 
 export class FuzzyWME extends WME {
@@ -904,6 +908,7 @@ export class Rete {
   betamemories: BetaMemory[] = [];
   consttestnodes: TestNode[] = [];
   joinnodes: JoinNode[] = [];
+  productionDefinitions: ProductionDefinition[] = [];
   productions: ProductionNode[] = [];
 
   // inferred from page 35: build_or_share_alpha memory:
@@ -919,7 +924,7 @@ export class Rete {
   }
 
   findWME(id: any, attr: any, val: any) {
-    function matchStrictStringOrApproximateNumeric(w) {
+    function matchStrictStringOrApproximateNumeric(w: WME) {
       const firstTwoFieldsEqual = w.fields[0] === id && w.fields[1] === attr;
       if (!firstTwoFieldsEqual) {
         return false;
@@ -957,10 +962,13 @@ export class Rete {
   }
 
   addProduction(lhs: GenericCondition[], rhs: string): ProductionNode {
-    return add_production(this, lhs, rhs);
+    const node = add_production(this, lhs, rhs);
+    this.productionDefinitions.push({lhs, rhs, node});
+    return node;
   }
 
   removeProduction(p: ProductionNode) {
+    this.productionDefinitions = this.productionDefinitions.filter(def => def.node !== p);
     remove_production(this, p);
   }
 
@@ -994,6 +1002,41 @@ export class Rete {
 
   addWMEsFromConditions(conds: GenericCondition[], variableValues?: StringToStringMap, mu: number | undefined = undefined) {
     return add_wmes_from_conditions(this, conds, variableValues, mu);
+  }
+
+  // Snapshots the whole live network - production structure plus current WMEs/tokens - so it can
+  // be primed back into a fresh Rete without replaying WMEs one by one through the matcher.
+  exportNetwork(): SerializedNetwork {
+    return {
+      fuzzyVariableNames: this.fuzzyVariables.map(fv => fv.getName()),
+      productions: this.productionDefinitions.map(serializeProductionDefinition),
+      content: exportNetworkContent(this),
+    };
+  }
+
+  // Restores a snapshot taken by exportNetwork into `this`, which must be a fresh Rete: register
+  // any FuzzyVariables (addFuzzyVariable) and custom aggregate codecs (registerAggregateComputationCodec)
+  // needed by the snapshot's productions before calling this, since production replay resolves them
+  // by name as the network structure is rebuilt.
+  //
+  // Missing FuzzyVariables can't simply be detected as a structural mismatch after the fact: a
+  // condition whose fuzzy variable isn't registered doesn't fail to compile, it silently falls
+  // back to a plain constant-test node (see build_or_share_alpha_memory_dataflow), which can end
+  // up with the exact same node count as the fuzzy version for small productions. So this is
+  // checked explicitly, by name, before any structural rebuild happens.
+  restoreNetwork(snapshot: SerializedNetwork): void {
+    strict.strict(
+      this.productionDefinitions.length === 0 && this.working_memory.length === 0,
+      'restoreNetwork requires a fresh Rete with no productions or working memory'
+    );
+    for (const name of snapshot.fuzzyVariableNames) {
+      strict.strict(this.isFuzzyVariable(name), `restoreNetwork requires FuzzyVariable "${name}" to be registered (addFuzzyVariable) first`);
+    }
+    for (const def of snapshot.productions) {
+      const {lhs, rhs} = deserializeProductionDefinition(def);
+      this.addProduction(lhs, rhs);
+    }
+    loadNetworkContent(this, snapshot.content);
   }
 
   static debug: boolean = false;
@@ -1645,6 +1688,192 @@ export class AggregateCondition extends Condition {
 
 export type GenericCondition = Condition | NegativeCondition| PositiveCondition | AggregateCondition;
 
+export type ProductionDefinition = { lhs: GenericCondition[]; rhs: string; node: ProductionNode };
+
+// Serialization of production LHS conditions, for persisting/restoring a Rete network's structure
+// without re-parsing or re-authoring the productions.
+
+export interface AggregateComputationCodec {
+  name: string;
+  matches(a: AggregateComputation<any>): boolean;
+  serializeArgs(a: AggregateComputation<any>): any;
+  deserialize(args: any): AggregateComputation<any>;
+}
+
+export const aggregateComputationCodecs: AggregateComputationCodec[] = [
+  {
+    name: '#COUNT',
+    matches: a => a instanceof AggregateCount,
+    serializeArgs: () => ({}),
+    deserialize: () => new AggregateCount(),
+  },
+  {
+    name: '#EXIST',
+    matches: a => a instanceof AggregateExist,
+    serializeArgs: () => ({}),
+    deserialize: () => new AggregateExist(),
+  },
+  {
+    name: '#SUM',
+    matches: a => a instanceof AggregateSum,
+    serializeArgs: a => ({variable: (a as AggregateSum).variable}),
+    deserialize: args => new AggregateSum(args.variable),
+  },
+];
+
+// Custom AggregateComputation subclasses need a codec registered here (matched first) before
+// their productions can be serialized/deserialized.
+export function registerAggregateComputationCodec(codec: AggregateComputationCodec) {
+  aggregateComputationCodecs.unshift(codec);
+}
+
+export type SerializedAggregateComputation = { name: string; args: any };
+
+function serializeAggregateComputation(a: AggregateComputation<any>): SerializedAggregateComputation {
+  const codec = aggregateComputationCodecs.find(c => c.matches(a));
+  strict.strict(codec, `No aggregate computation codec registered for ${a.constructor?.name}`);
+  return {name: codec!.name, args: codec!.serializeArgs(a)};
+}
+
+function deserializeAggregateComputation(s: SerializedAggregateComputation): AggregateComputation<any> {
+  const codec = aggregateComputationCodecs.find(c => c.name === s.name);
+  strict.strict(codec, `No aggregate computation codec registered for name ${s.name}`);
+  return codec!.deserialize(s.args);
+}
+
+export type SerializedField = { type: FieldType; v: string };
+
+function serializeField(f: Field): SerializedField {
+  return {type: f.type, v: f.v};
+}
+
+function deserializeField(s: SerializedField): Field {
+  return new Field(s.type, s.v);
+}
+
+export type SerializedArithExpr =
+  | { t: 'var'; v: string }
+  | { t: 'const'; v: number }
+  | { t: 'symconst'; v: string }
+  | { t: 'binop'; op: ArithOp; left: SerializedArithExpr; right: SerializedArithExpr };
+
+function serializeArithExpr(e: ConditionArithExpression): SerializedArithExpr {
+  if (e instanceof ConditionArithVar) return {t: 'var', v: e.v};
+  if (e instanceof ConditionArithConst) return {t: 'const', v: e.v};
+  if (e instanceof ConditionSymbolicConst) return {t: 'symconst', v: e.v};
+  if (e instanceof ConditionArithBinaryOp) {
+    return {t: 'binop', op: e.op, left: serializeArithExpr(e.leftOperand), right: serializeArithExpr(e.rightOperand)};
+  }
+  strict.strict(false, `Cannot serialize arithmetic expression of type ${(e as any).constructor?.name}`);
+  throw new Error('unreachable');
+}
+
+function deserializeArithExpr(s: SerializedArithExpr): ConditionArithExpression {
+  switch (s.t) {
+    case 'var': return new ConditionArithVar(s.v);
+    case 'const': return new ConditionArithConst(s.v);
+    case 'symconst': return new ConditionSymbolicConst(s.v);
+    case 'binop': return new ConditionArithBinaryOp(deserializeArithExpr(s.left), s.op, deserializeArithExpr(s.right));
+  }
+}
+
+export type SerializedArithTest = { comp: CompOp; left: SerializedArithExpr; right: SerializedArithExpr };
+
+function serializeArithTest(t: ConditionArithTest): SerializedArithTest {
+  return {comp: t.comp, left: serializeArithExpr(t.leftOperand), right: serializeArithExpr(t.rightOperand)};
+}
+
+function deserializeArithTest(s: SerializedArithTest): ConditionArithTest {
+  return new ConditionArithTest(deserializeArithExpr(s.left), s.comp, deserializeArithExpr(s.right));
+}
+
+export type SerializedCondition = {
+  t: 'cond';
+  attrs: [SerializedField, SerializedField, SerializedField];
+  intraArithTests: SerializedArithTest[];
+  extraArithTests: SerializedArithTest[];
+  wholeWmeVar?: string;
+};
+
+export type SerializedNegativeCondition = { t: 'neg'; conditions: SerializedGenericCondition[] };
+
+export type SerializedPositiveCondition = { t: 'pos'; conditions: SerializedGenericCondition[] };
+
+export type SerializedAggregateCondition = {
+  t: 'agg';
+  variable: string;
+  aggregateComputation: SerializedAggregateComputation;
+  innerConditions: SerializedGenericCondition[];
+  intraArithTests: SerializedArithTest[];
+  extraArithTests: SerializedArithTest[];
+};
+
+export type SerializedGenericCondition =
+  | SerializedCondition
+  | SerializedNegativeCondition
+  | SerializedPositiveCondition
+  | SerializedAggregateCondition;
+
+export function serializeCondition(cond: GenericCondition): SerializedGenericCondition {
+  if (cond instanceof NegativeCondition) {
+    return {t: 'neg', conditions: cond.negativeConditions.map(serializeCondition)};
+  }
+  if (cond instanceof PositiveCondition) {
+    return {t: 'pos', conditions: cond.positiveConditions.map(serializeCondition)};
+  }
+  if (cond instanceof AggregateCondition) {
+    return {
+      t: 'agg',
+      variable: cond.attrs[WMEFieldType.Ident].v,
+      aggregateComputation: serializeAggregateComputation(cond.aggregateComputation),
+      innerConditions: cond.innerConditions.map(serializeCondition),
+      intraArithTests: cond.intraArithTests.map(serializeArithTest),
+      extraArithTests: cond.extraArithTests.map(serializeArithTest),
+    };
+  }
+  return {
+    t: 'cond',
+    attrs: [serializeField(cond.attrs[0]), serializeField(cond.attrs[1]), serializeField(cond.attrs[2])],
+    intraArithTests: cond.intraArithTests.map(serializeArithTest),
+    extraArithTests: cond.extraArithTests.map(serializeArithTest),
+    wholeWmeVar: cond.wholeWmeVar,
+  };
+}
+
+export function deserializeCondition(s: SerializedGenericCondition): GenericCondition {
+  switch (s.t) {
+    case 'neg':
+      return new NegativeCondition(s.conditions.map(deserializeCondition));
+    case 'pos':
+      return new PositiveCondition(s.conditions.map(deserializeCondition));
+    case 'agg': {
+      const aggregateComputation = deserializeAggregateComputation(s.aggregateComputation);
+      const cond = new AggregateCondition(s.variable, aggregateComputation, s.innerConditions.map(deserializeCondition));
+      cond.intraArithTests = s.intraArithTests.map(deserializeArithTest);
+      cond.extraArithTests = s.extraArithTests.map(deserializeArithTest);
+      return cond;
+    }
+    case 'cond': {
+      const [ident, attr, val] = s.attrs.map(deserializeField);
+      const cond = new Condition(ident, attr, val);
+      cond.intraArithTests = s.intraArithTests.map(deserializeArithTest);
+      cond.extraArithTests = s.extraArithTests.map(deserializeArithTest);
+      if (s.wholeWmeVar !== undefined) cond.wholeWmeVar = s.wholeWmeVar;
+      return cond;
+    }
+  }
+}
+
+export type SerializedProductionDefinition = { lhs: SerializedGenericCondition[]; rhs: string };
+
+export function serializeProductionDefinition(def: { lhs: GenericCondition[]; rhs: string }): SerializedProductionDefinition {
+  return {lhs: def.lhs.map(serializeCondition), rhs: def.rhs};
+}
+
+export function deserializeProductionDefinition(s: SerializedProductionDefinition): { lhs: GenericCondition[]; rhs: string } {
+  return {lhs: s.lhs.map(deserializeCondition), rhs: s.rhs};
+}
+
 // implicitly defined on pg 35
 function lookup_earlier_cond_with_field(
   earlierConds: GenericCondition[],
@@ -2090,4 +2319,240 @@ function remove_beta_memory(r: Rete, betaMemory: BetaMemory) {
 
 function remove_production(r: Rete, p: ProductionNode) {
   remove_beta_memory(r, p);
+}
+
+// Content snapshot: bulk-load of WMEs and tokens into an already-rebuilt network, bypassing
+// alpha_memory_activation/join_activation entirely. Restoring requires replaying the exact same
+// productionDefinitions, in the exact same order, on an empty working memory first (see
+// deserializeProductionDefinition) - that is what makes the node enumeration below line up
+// positionally between the network that was exported and the one being restored into.
+
+// r.alphamemories/r.betamemories only track "regular" nodes built from plain conditions; the
+// synthetic nodes used by NCC/PCC/aggregate branches (dummy alpha memories, NccNode,
+// NccPartnerNode, AggregateNode, and the plain BetaMemory used to continue underneath them) are
+// only reachable through the node graph itself. r.joinnodes, in contrast, captures every JoinNode
+// ever built, so walking it is enough to deterministically enumerate every alpha and beta node.
+function enumerateAlphaMemories(r: Rete): AlphaMemory[] {
+  const seen = new Set<AlphaMemory>();
+  const result: AlphaMemory[] = [];
+  for (const j of r.joinnodes) {
+    if (!seen.has(j.amem_src)) {
+      seen.add(j.amem_src);
+      result.push(j.amem_src);
+    }
+  }
+  return result;
+}
+
+function enumerateBetaNodes(r: Rete): BetaMemory[] {
+  const result: BetaMemory[] = [];
+  for (const j of r.joinnodes) {
+    for (const child of j.children) {
+      result.push(child);
+    }
+  }
+  return result;
+}
+
+// WMEs and Tokens are mutually reachable: AggregateNode synthesizes value-carrying WMEs whose
+// field is a raw Token (see AggregateNode.join_activation, `new WME(aggregateOnTokens, '#token',
+// owner_t)`, matched by TokenTest/ExistTest), not just plain values or nested WMEs. Collection
+// therefore has to be mutually recursive over both universes at once.
+type CollectionContext = {
+  wmes: WME[];
+  wmeIndex: Map<WME, number>;
+  tokens: Token[];
+  tokenIndex: Map<Token, number>;
+};
+
+function collectWME(w: WME, ctx: CollectionContext): number {
+  const existing = ctx.wmeIndex.get(w);
+  if (existing !== undefined) return existing;
+  const index = ctx.wmes.length;
+  ctx.wmeIndex.set(w, index);
+  ctx.wmes.push(w);
+  for (const f of w.fields) {
+    if (f instanceof WME) collectWME(f, ctx);
+    else if (f instanceof Token) collectToken(f, ctx);
+  }
+  return index;
+}
+
+function collectToken(t: Token | null, ctx: CollectionContext): number | null {
+  if (t === null) return null;
+  const existing = ctx.tokenIndex.get(t);
+  if (existing !== undefined) return existing;
+  const index = ctx.tokens.length;
+  ctx.tokenIndex.set(t, index);
+  ctx.tokens.push(t);
+  collectWME(t.wme, ctx);
+  collectToken(t.parent, ctx);
+  collectToken(t.owner, ctx);
+  if (t.nccResults) {
+    for (const nr of t.nccResults) collectToken(nr, ctx);
+  }
+  return index;
+}
+
+export type SerializedWMEField = string | number | { ref: number } | { tokenRef: number };
+
+export type SerializedWME = {
+  fields: [SerializedWMEField, SerializedWMEField, SerializedWMEField];
+  mu?: number;
+};
+
+export type SerializedToken = {
+  wme: number;
+  parent: number | null;
+  owner: number | null;
+  nccResults: number[] | null;
+};
+
+export type SerializedBetaNodeItems = {
+  items: number[];
+  oldItems?: number[];
+};
+
+export type SerializedNetworkContent = {
+  workingMemoryCount: number;
+  wmes: SerializedWME[];
+  tokens: SerializedToken[];
+  alphaMemoryItems: number[][]; // parallel to the enumerateAlphaMemories(r) order
+  betaNodeItems: SerializedBetaNodeItems[]; // parallel to the enumerateBetaNodes(r) order
+};
+
+// The full snapshot produced by Rete.exportNetwork()/consumed by Rete.restoreNetwork().
+export type SerializedNetwork = {
+  fuzzyVariableNames: string[];
+  productions: SerializedProductionDefinition[];
+  content: SerializedNetworkContent;
+};
+
+export function exportNetworkContent(r: Rete): SerializedNetworkContent {
+  const ctx: CollectionContext = {wmes: [], wmeIndex: new Map(), tokens: [], tokenIndex: new Map()};
+  for (const w of r.working_memory) collectWME(w, ctx);
+  const workingMemoryCount = ctx.wmes.length;
+
+  const alphaMemories = enumerateAlphaMemories(r);
+  for (const am of alphaMemories) {
+    for (const w of am.items) collectWME(w, ctx);
+  }
+
+  const betaNodes = enumerateBetaNodes(r);
+  for (const node of betaNodes) {
+    for (const t of node.items) collectToken(t, ctx);
+    if (node instanceof ProductionNode) {
+      for (const t of node.oldItems) collectToken(t, ctx);
+    }
+  }
+
+  function serializeWMEField(f: any): SerializedWMEField {
+    if (f instanceof WME) return {ref: ctx.wmeIndex.get(f)!};
+    if (f instanceof Token) return {tokenRef: ctx.tokenIndex.get(f)!};
+    return f;
+  }
+
+  const serializedWmes: SerializedWME[] = ctx.wmes.map(w => {
+    const fields = w.fields.map(serializeWMEField) as SerializedWME['fields'];
+    const serialized: SerializedWME = {fields};
+    if (w instanceof FuzzyWME) serialized.mu = w.μ;
+    return serialized;
+  });
+
+  const serializedTokens: SerializedToken[] = ctx.tokens.map(t => ({
+    wme: ctx.wmeIndex.get(t.wme)!,
+    parent: t.parent === null ? null : ctx.tokenIndex.get(t.parent)!,
+    owner: t.owner === null ? null : ctx.tokenIndex.get(t.owner)!,
+    nccResults: t.nccResults === null ? null : t.nccResults.map(nr => ctx.tokenIndex.get(nr)!),
+  }));
+
+  const alphaMemoryItems: number[][] = alphaMemories.map(am => am.items.map(w => ctx.wmeIndex.get(w)!));
+
+  const betaNodeItems: SerializedBetaNodeItems[] = betaNodes.map(node => {
+    const entry: SerializedBetaNodeItems = {items: node.items.map(t => ctx.tokenIndex.get(t)!)};
+    if (node instanceof ProductionNode) {
+      entry.oldItems = node.oldItems.map(t => ctx.tokenIndex.get(t)!);
+    }
+    return entry;
+  });
+
+  return {workingMemoryCount, wmes: serializedWmes, tokens: serializedTokens, alphaMemoryItems, betaNodeItems};
+}
+
+export function loadNetworkContent(r: Rete, content: SerializedNetworkContent): void {
+  // Bare shells first: a WME field may reference a Token whose .wme chain loops back through
+  // other WMEs (AggregateNode's value-carrying WMEs), so WME fields can only be patched once
+  // both the full WME table and the full Token table exist.
+  const wmes: WME[] = content.wmes.map(sw =>
+    sw.mu !== undefined ? new FuzzyWME('', '', '', sw.mu) : new WME('', '', '')
+  );
+
+  const tokens: (Token | undefined)[] = new Array(content.tokens.length);
+  function buildToken(i: number): Token {
+    const existing = tokens[i];
+    if (existing) return existing;
+    const rec = content.tokens[i];
+    const parent = rec.parent === null ? null : buildToken(rec.parent);
+    const t = new Token(wmes[rec.wme], parent);
+    tokens[i] = t;
+    return t;
+  }
+  for (let i = 0; i < content.tokens.length; ++i) buildToken(i);
+  content.tokens.forEach((rec, i) => {
+    const t = tokens[i]!;
+    t.owner = rec.owner === null ? null : buildToken(rec.owner);
+    t.nccResults = rec.nccResults === null ? null : rec.nccResults.map(idx => buildToken(idx));
+  });
+
+  content.wmes.forEach((sw, i) => {
+    const w = wmes[i];
+    for (let f = 0; f < sw.fields.length; ++f) {
+      const field = sw.fields[f];
+      if (typeof field === 'object' && field !== null) {
+        w.fields[f] = 'ref' in field ? wmes[field.ref] : buildToken((field as {tokenRef: number}).tokenRef);
+      } else {
+        w.fields[f] = field;
+      }
+    }
+  });
+  r.working_memory = wmes.slice(0, content.workingMemoryCount);
+
+  const alphaMemories = enumerateAlphaMemories(r);
+  strict.strict(
+    alphaMemories.length === content.alphaMemoryItems.length,
+    'Alpha memory count mismatch between snapshot and rebuilt network; productions must be replayed in the same order they were originally added'
+  );
+  alphaMemories.forEach((am, i) => {
+    am.items = content.alphaMemoryItems[i].map(idx => wmes[idx]);
+  });
+
+  const betaNodes = enumerateBetaNodes(r);
+  strict.strict(
+    betaNodes.length === content.betaNodeItems.length,
+    'Beta node count mismatch between snapshot and rebuilt network; productions must be replayed in the same order they were originally added'
+  );
+  betaNodes.forEach((node, i) => {
+    const entry = content.betaNodeItems[i];
+    node.items = entry.items.map(idx => buildToken(idx));
+    if (node instanceof ProductionNode) {
+      node.oldItems = (entry.oldItems ?? []).map(idx => buildToken(idx));
+    }
+  });
+
+  // AggregateNode.tokensByOwnerToken is a pure cache over .items; recompute rather than store it.
+  for (const node of betaNodes) {
+    if (node instanceof AggregateNode) {
+      const grouped: {owner: Token; tokens: Token[]}[] = [];
+      for (const t of node.items) {
+        const owner = findOwnerToken(t.parent!, node.numberOfConjuncts - 1);
+        let entry = grouped.find(g => g.owner === owner);
+        if (!entry) {
+          entry = {owner, tokens: []};
+          grouped.push(entry);
+        }
+        entry.tokens.push(t);
+      }
+      node.tokensByOwnerToken = grouped;
+    }
+  }
 }

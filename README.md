@@ -60,6 +60,11 @@ token that was produced, and the name of the production. Whenever a production r
 the corresponding justification is removed from the WME. When a WME no longer has any justification, it is retracted,
 causing the same logic to take effect for other productions, perhaps.
 
+### Network snapshots
+A Rete instance's whole live state - productions plus current working memory and matched tokens -
+can be exported and used to prime a fresh instance back into that exact state, without replaying
+WMEs one by one through the matcher. This is explained in more detail [here](./README-snapshot.md).
+
 ### Nested Search Contexts
 Given a knowledge base, one might need to explore various hypotheses. These hypotheses can be tried out, validated, and
 perhaps refuted. This activity creates a _Search Space_. This is explained in more detail [here](./README-nested.md).

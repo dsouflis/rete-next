@@ -261,7 +261,6 @@ semantics.addOperation<ProductionSpec[]>('toSpecs', {
     const condsSpecs: MultipleConditions = condNode.toSpecs();
     const specsToTranslate: any[] = [condsSpecs];
     const whereOptSpecs = whereOpt.toSpecs();
-    let whereAdditionalSpecs = [];
     if(whereOptSpecs.length) {
       const whereSpecs = whereOptSpecs[0] as WhereComp[];
       for (const whereSpec of whereSpecs) {
@@ -276,7 +275,7 @@ semantics.addOperation<ProductionSpec[]>('toSpecs', {
         ));
       }
     }
-    const lhs = condsSpecsToConditions([...specsToTranslate, ...whereAdditionalSpecs]);
+    const lhs = condsSpecsToConditions(specsToTranslate);
     const varSpec = varNode.toSpecs();
     const varSpecs = varsOpt.toSpecs();
     const variables = [varSpec, ...varSpecs];
