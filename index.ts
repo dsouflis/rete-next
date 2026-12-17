@@ -772,9 +772,14 @@ export class NccPartnerNode extends BetaMemory {
       const [owner_t, owner_w] = findOwnerTokenConstituents(t, w, this.numberOfConjuncts);
       const found = this.nccNode && this.nccNode.items.find(t1 => tokenIsParentAndWME(t1, owner_t, owner_w));
       if(found) {
+        // Deactivate the owner's descendants only when this is its first match: with more than one match it is
+        // already deactivated, and a second deactivation reaches children that no longer hold the token.
+        const wasUnblocked = !found.nccResults?.length;
         found.addToNccResults(fullToken);
-        for (const child of this.nccNode!.children) {
-          child.beta_activation(found, false);
+        if (wasUnblocked) {
+          for (const child of this.nccNode!.children) {
+            child.beta_activation(found, false);
+          }
         }
       } else {
         this.items = [fullToken, ...this.items];
