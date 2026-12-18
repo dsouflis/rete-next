@@ -399,6 +399,13 @@ class ExistTest implements AbstractTestAtJoinNode {
   }
 }
 
+function tokenContainsWME(t: Token | null, w: WME): boolean {
+  for (let p = t; p !== null; p = p.parent) {
+    if (p.wme === w) return true;
+  }
+  return false;
+}
+
 // pg 22
 export class Token {
   parent: Token | null; // items [0..i-1]
@@ -582,6 +589,10 @@ class JoinNode extends Identifiable {
     if (this.bmem_src) {
       for (const t of this.bmem_src.items) {
         if(t.nccResults && t.nccResults.length) continue;
+        // On removal, skip a token that already contains w (w matched an earlier condition too): that token and all
+        // its extensions are removed through the beta side, by the join for that earlier condition. Removing them
+        // here as well deletes them twice ("Did not find token", and a spurious delete reaching an NCC partner).
+        if (!add && tokenContainsWME(t, w)) continue;
         if (!this.perform_join_tests(t, w)) continue;
         for (const child of this.children) child.join_activation(t, w, add);
       }
@@ -737,8 +748,12 @@ export class NccNode extends BetaMemory {
         console.error(`ncc-node #${this.id}: Did not find token with WME=${w.toString()} and parent=${t?.toString()}`);
         return;
       }
-      for (let child of this.children) {
-        child.beta_activation(fullToken, add);
+      // A blocked owner (one with NCC results) was already deactivated in the children when it became blocked, so
+      // only an unblocked owner's deletion is passed down; a second deletion reaches children that don't hold it.
+      if (!fullToken.nccResults?.length) {
+        for (let child of this.children) {
+          child.beta_activation(fullToken, add);
+        }
       }
       this.items = this.items.filter(t1 => t1 !== fullToken);
     }
